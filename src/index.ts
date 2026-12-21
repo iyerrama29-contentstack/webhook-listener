@@ -12,23 +12,22 @@ import { createListener } from './core';
 import { defaultConfig } from './defaults';
 import { logger as log, setLogger } from './logger';
 import { MESSAGES } from './messages';
-import { collectSecrets, mask, maskText } from './security';
+import { collectSecrets, mask, maskText, resolveTolerance } from './security';
 import { EventEmitter } from 'events';
 
 const debug = Debug('webhook:listener');
 let notify;
-let config: any = {};
 let appConfig: any = defaultConfig;
 let server: any = null;
-let reconnectAttempts = 0;
 let isShuttingDown = false;
-let isInLongTermRetry = false;
 const emitter = new EventEmitter();
 
 /**
  * Register a function that will get called when webhook is triggered.
  * @public
- * @param {function} consumer Function that will get called when webhook is triggered.
+ * @param {function} consumer Called with the event data. Should return a promise.
+ * @returns {boolean} true
+ * @throws {Error} when consumer is not a function
  */
 export function register(consumer: any) {
   if (typeof consumer !== 'function') {
@@ -40,11 +39,31 @@ export function register(consumer: any) {
 }
 
 /**
- * Start webhook listener with enhanced error handling and reconnection logic.
+ * @typedef {Object} ListenerConfig
+ * @property {Object} [listener]
+ * @property {number} [listener.port=5000] Port to listen on. The PORT environment variable wins when set.
+ * @property {string} [listener.host] Address to bind to. Not set: every interface.
+ * @property {string} [listener.endpoint='/notify'] URL path of the webhook. A missing leading "/" is added.
+ * @property {{user: string, pass: string}} [listener.basic_auth] Basic auth. Empty values make start fail.
+ * @property {Object<string, string|number>} [listener.headers] Headers that must match. Names are matched in lower case.
+ * @property {{secret: string, header?: string, algorithm?: string, encoding?: string, timestampHeader?: string, toleranceSeconds?: number}} [listener.signature]
+ *   HMAC over the request body after any content-encoding is undone. Replay protection needs timestampHeader.
+ *   toleranceSeconds must be finite and above 0 (a string that is not numeric, such as '30s', is refused; null or an object is read as 300 with a warning).
+ * @property {Object<string, string[]>} [listener.actions] Events to process per module, for example `{ entry: ['publish'] }`.
+ * @property {boolean} [listener.respondWithErrorStatus=false] true: answer 500 when the notification fails. Default: always 200.
+ * @property {number} [listener.notifyWaitMs=2000] With respondWithErrorStatus: how long to wait for the notification.
+ * @property {Object} [listener.reconnection] Not used by this version. Kept so existing configs stay valid.
+ * @property {string|number} [reqBodyLimit='1mb'] Largest request body (top level, not under listener).
+ */
+
+/**
+ * Start the webhook listener. Logs a warning when no authentication is set, when no host is set, and
+ * when a signature has no timestampHeader. `register` must be called first.
  * @public
- * @param {Object} userConfig JSON object that will override default config.
+ * @param {ListenerConfig} userConfig JSON object that will override default config.
  * @param {Logger} customLogger Instance of a logger that should have info, debug, error, warn method.
- * @returns {Promise} Promise object represents http.Server
+ * @returns {Promise<http.Server>} Resolves with the listening server. Rejects on a bad config, a missing
+ *   notify function or a listen error.
  */
 export function start(userConfig: any, customLogger?: any) {
   return new Promise((resolve, reject) => {
@@ -56,6 +75,7 @@ export function start(userConfig: any, customLogger?: any) {
       const candidate = merge({}, appConfig, userConfig);
       validateConfig(candidate);
       appConfig = candidate;
+      warnAboutOpenConfig(appConfig);
 
       if (!notify) {
         log.error(
@@ -81,7 +101,7 @@ export function start(userConfig: any, customLogger?: any) {
 }
 
 /**
- * Start the HTTP server with error handling and reconnection logic.
+ * Start the HTTP server, closing a server that is already listening first.
  * @private
  */
 function startServer(): Promise<any> {
@@ -130,16 +150,13 @@ function createNewServer(resolve: Function, reject: Function) {
     serverInstance.on('close', () => {
       log.info(MESSAGES.SERVER_CLOSED);
       if (!isShuttingDown) {
-        debug('Server closed, will attempt reconnection');
-        // Don't immediately reconnect here, let the error handler do it
+        debug('Server closed');
       }
     });
       
     // Handle server listen errors (like EADDRINUSE)
     serverInstance.on('listening', () => {
       log.info(MESSAGES.SERVER_RUNNING(port));
-      reconnectAttempts = 0; // Reset reconnect attempts on successful start
-      isInLongTermRetry = false;
       emitter.emit('server-started', serverInstance);
       resolve(serverInstance);
     });
@@ -149,7 +166,7 @@ function createNewServer(resolve: Function, reject: Function) {
       log.error(MESSAGES.SERVER_ERROR(maskText(error.message, collectSecrets(appConfig)), error.code));
       debug('Server error details:', error);
       
-      // For all errors (including EADDRINUSE), reject and let reconnection logic handle it
+      // For all errors (including EADDRINUSE), tell listeners and reject
       if (!isShuttingDown) {
         emitter.emit('server-error', error);
       }
@@ -168,83 +185,9 @@ function createNewServer(resolve: Function, reject: Function) {
 }
 
 /**
- * Handle server reconnection with exponential backoff.
- * @private
- */
-function handleServerReconnection() {
-  if (isShuttingDown) {
-    return;
-  }
-  
-  reconnectAttempts++;
-  
-  // Get config values with fallbacks at runtime
-  const maxReconnectAttempts = appConfig.listener?.reconnection?.maxAttempts || 10;
-  const reconnectDelay = appConfig.listener?.reconnection?.initialDelay || 15000;
-  const longTermRetryDelay = appConfig.listener?.reconnection?.maxDelay || 60000;
-  
-  // Use shorter delays and reset counter more frequently
-  let delay;
-  if (reconnectAttempts <= 3) {
-    // Quick retries for first 3 attempts (2s, 4s, 8s) + small random delay to avoid port conflicts
-    delay = Math.min(2000 * Math.pow(2, reconnectAttempts - 1), 8000) + Math.random() * 1000;
-  } else if (reconnectAttempts <= maxReconnectAttempts) {
-    // Medium delays for attempts 4-maxAttempts + random delay
-    delay = reconnectDelay + Math.random() * 5000;
-  } else {
-    // Longer delays for persistent issues + random delay
-    delay = longTermRetryDelay + Math.random() * 10000;
-    // Reset counter every maxReconnectAttempts to give fresh chances
-    if (reconnectAttempts > maxReconnectAttempts) {
-      log.info('Resetting reconnection counter for fresh attempts');
-      reconnectAttempts = 0;
-    }
-  }
-  
-  log.info(MESSAGES.RECONNECT_DELAY(delay));
-  
-  setTimeout(() => {
-    if (!isShuttingDown) {
-      startServer()
-        .then((serverInstance) => {
-          server = serverInstance;
-          reconnectAttempts = 0; // Reset counter on success
-          log.info(MESSAGES.RECONNECT_SUCCESS);
-          emitter.emit('reconnect-success', serverInstance);
-        })
-        .catch((error) => {
-          log.warn(MESSAGES.RECONNECT_FAILED(error.message));
-          handleServerReconnection(); // Try again
-        });
-    }
-  }, delay);
-}
-
-/**
- * Check if an error is a network-related error that requires reconnection.
- * @private
- */
-function isNetworkError(error: any): boolean {
-  const networkErrorCodes = [
-    'ECONNRESET',
-    'ECONNREFUSED', 
-    'ETIMEDOUT',
-    'ENOTFOUND',
-    'EHOSTUNREACH',
-    'EPIPE',
-    'EADDRINUSE'
-  ];
-  
-  return networkErrorCodes.includes(error.code) || 
-         error.message?.includes('socket hang up') ||
-         error.message?.includes('connection reset');
-}
-
-
-
-/**
- * Gracefully shutdown the webhook listener.
+ * Gracefully shutdown the webhook listener: stops accepting connections and resolves when the server is closed.
  * @public
+ * @returns {Promise<void>}
  */
 export function shutdown(): Promise<void> {
   return new Promise((resolve) => {
@@ -262,8 +205,10 @@ export function shutdown(): Promise<void> {
 }
 
 /**
- * Get the event emitter for webhook listener events.
+ * Get the event emitter for webhook listener events: `server-started` (with the server) and
+ * `server-error` (with the error).
  * @public
+ * @returns {EventEmitter}
  */
 export function getEventEmitter(): EventEmitter {
   return emitter;
@@ -273,23 +218,50 @@ export function getEventEmitter(): EventEmitter {
  * @public
  * @method setConfig
  * @description
- * Sets listener library's configuration
- * @param _config Listener lib config
+ * Sets listener library's configuration. The merged config is validated first; a bad value throws
+ * and nothing changes. The new config applies from the next request. A change of port or host needs a new start.
+ * @param {ListenerConfig} _config Listener lib config
  */
 export const setConfig = (_config) => {
-  validateConfig(merge({}, appConfig, _config))
-  appConfig = merge(appConfig, _config)
+  // validate a merged copy, then merge that copy: the endpoint is normalised the same way as in start
+  const candidate = merge({}, appConfig, _config);
+  validateConfig(candidate);
+  appConfig = merge(appConfig, candidate);
 }
 
 /**
- * Get configuration.
+ * Get the active configuration (defaults merged with the config given to start and setConfig).
+ * The result is a copy. Secrets are masked: a key that looks like a secret (password, token, key,
+ * auth, signature, url, headers values) is returned as `[MASKED]`.
+ * @public
+ * @returns {Object} masked copy of the configuration
  */
 export function getConfig() {
-  return config;
+  return mask(appConfig, collectSecrets(appConfig));
 }
 
 /**
- * Validates configuration.
+ * Logs a warning for each setting that leaves the listener open. The warnings change nothing.
+ * @private
+ */
+function warnAboutOpenConfig(cfg: any) {
+  const l = (cfg && cfg.listener) || {};
+  const hasAuth = !!l.basic_auth || (!!l.headers && Object.keys(l.headers).length > 0) || !!l.signature;
+  if (!hasAuth) {
+    log.warn(MESSAGES.WARN_NO_AUTH);
+  }
+  if (!l.host) {
+    log.warn(MESSAGES.WARN_NO_HOST);
+  }
+  if (l.signature && !l.signature.timestampHeader) {
+    log.warn(MESSAGES.WARN_NO_TIMESTAMP);
+  }
+}
+
+/**
+ * Validates configuration. Throws a TypeError for an empty or wrong-typed secret, two header names that differ only in case,
+ * a numeric toleranceSeconds that is not a finite positive number (a string that is not numeric is refused; null or an object becomes 300 with a warning), a bad endpoint or a bad port. Adds a leading "/" to the endpoint.
+ * @private
  * @param {object} customConfig JSON object that needs to validate.
  */
 function validateConfig(customConfig) {
@@ -302,6 +274,15 @@ function validateConfig(customConfig) {
     }
     const hdrs = customConfig.listener.headers;
     if (hdrs) {
+      // names are matched in lower case: two names that differ only in case could never both match
+      const seen: any = {};
+      Object.keys(hdrs).forEach((k) => {
+        const lower = k.toLowerCase();
+        if (Object.prototype.hasOwnProperty.call(seen, lower)) {
+          throw new TypeError(MESSAGES.DUPLICATE_HEADER(k));
+        }
+        seen[lower] = true;
+      });
       Object.keys(hdrs).forEach((k) => {
         if (hdrs[k] === undefined || hdrs[k] === null || hdrs[k] === '' || !plain(hdrs[k])) {
           throw new TypeError(MESSAGES.EMPTY_SECRET(`listener.headers.${k}`));
@@ -311,6 +292,17 @@ function validateConfig(customConfig) {
     const sig = customConfig.listener.signature;
     if (sig && (!sig.secret || typeof sig.secret !== 'string')) {
       throw new TypeError(MESSAGES.EMPTY_SECRET('listener.signature.secret'));
+    }
+    if (sig && sig.toleranceSeconds !== undefined) {
+      const tolerance = resolveTolerance(sig.toleranceSeconds);
+      if (tolerance.error) {
+        throw new TypeError(MESSAGES.INVALID_TOLERANCE(sig.toleranceSeconds));
+      }
+      if (tolerance.fallback) {
+        // not numeric: 300, as in earlier builds
+        log.warn(MESSAGES.WARN_TOLERANCE_FALLBACK);
+        sig.toleranceSeconds = tolerance.seconds;
+      }
     }
     if (customConfig.listener.endpoint) {
       if (typeof customConfig.listener.endpoint === 'string') {

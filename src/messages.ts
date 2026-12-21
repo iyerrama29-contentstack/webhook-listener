@@ -9,7 +9,7 @@
 /**
  * Centralized messages for the webhook listener.
  * This file contains all log messages, debug messages, and error messages
- * used throughout the application, including enhanced error handling and reconnection messages.
+ * used throughout the application.
  */
 
 export const MESSAGES = {
@@ -25,6 +25,12 @@ export const MESSAGES = {
   INVALID_LISTENER_ENDPOINT: 'Please provide a valid listener endpoint.',
   EMPTY_SECRET: (name: string) => `${name} is configured but empty or not a string or number. Set a value or remove it. An empty secret would never authenticate.`,
   INVALID_LISTENER_PORT: 'Please provide a valid listener port.',
+  INVALID_TOLERANCE: (value: any) => `listener.signature.toleranceSeconds must be a finite number greater than 0, got ${JSON.stringify(typeof value === 'number' ? String(value) : value)}. Give seconds as a number, for example 30.`,
+  WARN_TOLERANCE_FALLBACK: 'listener.signature.toleranceSeconds is not a number: 300 seconds is used.',
+  DUPLICATE_HEADER: (name: string) => `listener.headers has two names that differ only in case ('${name}'). Header names are matched in lower case, so no request could match both. Keep one.`,
+  WARN_NO_AUTH: 'Webhook listener has no authentication (no basic_auth, headers or signature): anyone who can reach the port can trigger a sync.',
+  WARN_NO_HOST: 'listener.host is not set: the listener accepts connections on every interface, over plain HTTP.',
+  WARN_NO_TIMESTAMP: 'listener.signature has no timestampHeader: a captured signed request can be replayed for ever.',
   
   // Log messages for core.ts
   REQUEST_RECEIVED: 'Request received.',
@@ -52,19 +58,12 @@ export const MESSAGES = {
   UNABLE_TO_REGISTER_LOGGER: (name: string, instance: any) => 
     `Unable to register custom logger: '${name}()' does not exist on ${instance}.`,
     
-  // Enhanced error handling and reconnection messages
+  // Server and connection messages
   SERVER_ERROR: (message: string, code: string) => 
     `Webhook server error: ${message} (${code || 'NO_CODE'})`,
   CLIENT_ERROR: (message: string) => 
     `Webhook client error: ${message}`,
   SERVER_CLOSED: 'Webhook server closed unexpectedly.',
-  SERVER_RECONNECTING: (attempt: number, maxAttempts: number) => 
-    `Attempting to reconnect webhook server (${attempt}/${maxAttempts})...`,
-  RECONNECT_DELAY: (delay: number) => 
-    `Waiting ${delay}ms before reconnection attempt...`,
-  RECONNECT_SUCCESS: 'Webhook server reconnected successfully.',
-  RECONNECT_FAILED: (error: string) => 
-    `Webhook server reconnection failed: ${error}`,
   SERVER_SHUTDOWN_COMPLETE: 'Webhook server shutdown completed.',
 };
 

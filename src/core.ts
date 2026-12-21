@@ -9,7 +9,7 @@
 import BasicAuth from 'basic-auth';
 import * as bodyParser from 'body-parser';
 import { debug as Debug } from 'debug';
-import { createServer } from 'http';
+import { createServer, STATUS_CODES } from 'http';
 import { logger as log } from './logger';
 import { MESSAGES } from './messages';
 import { checkSignature, collectSecrets, mask, maskText, safeEqual } from './security';
@@ -35,7 +35,46 @@ const safeText = (e: any) => {
 };
 const debug = Debug('webhook:listener');
 
-let jsonParser = bodyParser.json({ limit: '1mb' });
+// The JSON parser is built once per body limit and kept. The limit is read from the config
+// at each request, so a change made by setConfig applies from the next request.
+let jsonParser: any;
+let jsonParserLimit: any;
+const getJsonParser = () => {
+  const limit = _config.reqBodyLimit || '1mb';
+  if (!jsonParser || jsonParserLimit !== limit) {
+    jsonParserLimit = limit;
+    jsonParser = bodyParser.json({
+      limit,
+      // The signature is checked here, before the JSON text is parsed. body-parser has already undone any
+      // content-encoding (gzip), so the bytes are the decoded body, not the bytes on the wire.
+      verify: (req: any, _res: any, buf: Buffer) => {
+        const sigCfg = _config.listener && _config.listener.signature;
+        if (!sigCfg) { return; }
+        const sigError = checkSignature(sigCfg, req.headers, buf);
+        if (sigError) {
+          debug('Signature check failed: %s', sigError);
+          const err: any = new Error('Invalid signature.');
+          err.status = 401;
+          err.statusCode = 401;
+          throw err;
+        }
+        req.signatureVerified = true;
+      },
+    });
+  }
+  return jsonParser;
+};
+
+// Turns an error of the body parser into an answer. A 4xx of the parser is the caller's mistake and is
+// answered as such. Anything else is a server error.
+const clientStatus = (err: any): number | undefined => {
+  const status = err && (err.status || err.statusCode);
+  return typeof status === 'number' && status >= 400 && status < 500 ? status : undefined;
+};
+const reject4xx = (statusCode: number, body: string) =>
+  Promise.reject({ body, statusCode, statusMessage: STATUS_CODES[statusCode] || 'Bad Request' });
+const isObject = (v: any) => !!v && typeof v === 'object' && !Array.isArray(v);
+
 /**
  * Handle requests with enhanced error handling for socket issues
  * @param {Object} request request object
@@ -115,7 +154,7 @@ const requestHandler = (request, response) => {
     if (_config && _config.listener) {
       for (const headerKey in _config.listener.headers) {
         debug(MESSAGES.VALIDATING_HEADERS);
-        if (!safeEqual(request.headers[headerKey], _config.listener.headers[headerKey])) {
+        if (!safeEqual(request.headers[headerKey.toLowerCase()], _config.listener.headers[headerKey])) {
           debug(MESSAGES.HEADER_NOT_FOUND(headerKey));
           return Promise.reject({
               body: 'Header key mismatch.',
@@ -131,46 +170,51 @@ const requestHandler = (request, response) => {
       const sigCfg = _config.listener && _config.listener.signature;
       // a signature block with an empty secret fails closed instead of turning the check off
       const sigOn = !!sigCfg;
-      if (_config.reqBodyLimit || sigOn) {
-        jsonParser = bodyParser.json({
-          limit: _config.reqBodyLimit || '1mb',
-          verify: (req: any, _res: any, buf: Buffer) => { if (sigOn) { req.rawBody = buf; } },
-        });
-      }
-      await new Promise((resolve, reject) => {
-        jsonParser(request, response, (err) => {
-          if (err) {
-            reject(err);
-          } else {
-            resolve(undefined);
-          }
-        });
-      });
-      if (sigOn) {
-        const sigError = checkSignature(sigCfg, request.headers, request.rawBody);
-        if (sigError) {
-          debug('Signature check failed: %s', sigError);
-          return Promise.reject({
-            body: 'Invalid signature.',
-            statusCode: 401,
-            statusMessage: 'Unauthorized',
+      try {
+        await new Promise((resolve, reject) => {
+          getJsonParser()(request, response, (err) => {
+            if (err) {
+              reject(err);
+            } else {
+              resolve(undefined);
+            }
           });
+        });
+      } catch (parseError) {
+        const status = clientStatus(parseError);
+        if (status === undefined) {
+          throw parseError;
         }
+        // a bad body is the caller's mistake: quiet log, 4xx answer
+        debug('Request body rejected: %s', parseError && (parseError as any).type);
+        return reject4xx(status, status === 401 ? 'Invalid signature.' : 'Request body rejected.');
+      }
+      // a request the parser skipped (no JSON content type, or no body) was not verified: fail closed
+      if (sigOn && !request.signatureVerified) {
+        debug('Signature check failed: no signed JSON body');
+        return reject4xx(401, 'Invalid signature.');
       }
       const body = request.body;
+      if (body === undefined) {
+        // body-parser leaves the body unset when the content type is not JSON
+        debug('Request body missing or not JSON');
+        return reject4xx(415, 'Content type must be application/json.');
+      }
+      if (!isObject(body)) {
+        return reject4xx(400, 'Body must be a JSON object.');
+      }
       const type = body.module;
       const event = body.event;
-      let locale;
-
-      if (type !== 'content_type') {
-        locale = body.data.locale;
+      if (typeof type !== 'string' || typeof event !== 'string') {
+        return reject4xx(400, 'Body needs module and event.');
       }
-      debug('_config.listener.actions[type]', _config.listener.actions[type]);
+      const actions = _config.listener.actions || {};
       debug(MESSAGES.EVENT, event);
       // validate event:type
       if (
-        !_config.listener.actions[type] ||
-        _config.listener.actions[type].indexOf(event) === -1
+        !Object.prototype.hasOwnProperty.call(actions, type) ||
+        !Array.isArray(actions[type]) ||
+        actions[type].indexOf(event) === -1
       ) {
         debug(MESSAGES.EVENT_NOT_DEFINED(event, type));
         return Promise.reject({
@@ -178,6 +222,18 @@ const requestHandler = (request, response) => {
           statusCode: 403,
           statusMessage: 'Forbidden',
         });
+      }
+      // the shape of the data the event needs
+      const content = body.data;
+      let shapeOk = isObject(content);
+      if (shapeOk && type === 'asset') { shapeOk = isObject(content.asset); }
+      if (shapeOk && type === 'entry') { shapeOk = isObject(content.entry) && isObject(content.content_type) && !!content.content_type.uid; }
+      if (!shapeOk) {
+        return reject4xx(400, 'Body data is missing or malformed.');
+      }
+      let locale;
+      if (type !== 'content_type') {
+        locale = body.data.locale;
       }
 
       const data: any = {};
@@ -201,8 +257,10 @@ const requestHandler = (request, response) => {
       data.event = event;
       if (_config.listener.respondWithErrorStatus !== true) {
         // Default, as before: do not wait, answer 200, log a failure.
-        _notify(data).then((result) => {
-          debug(MESSAGES.DATA_RECEIVED_NOTIFY, result);
+        // a notify function that returns no promise is allowed: wrap its result
+        Promise.resolve(_notify(data)).then((result) => {
+          // the result is not printed: it is not known what it holds
+          debug(MESSAGES.DATA_RECEIVED_NOTIFY, result === null ? 'null' : typeof result);
         }).catch((error) => {
           log.error(MESSAGES.ERROR_OCCURRED_NOTIFY, safeText(error));
           debug('Notify function error details:', safeText(error));
@@ -245,7 +303,8 @@ const requestHandler = (request, response) => {
       });
     }
   }).then((value) => {
-    debug(MESSAGES.VALUE, value);
+    // the answer is logged by status only: the webhook payload can hold content and is never printed
+    debug(MESSAGES.VALUE, value.statusCode);
     
     // Check if response is still writable before sending
     if (!response.headersSent && !response.destroyed) {
@@ -253,7 +312,7 @@ const requestHandler = (request, response) => {
         response.setHeader('Content-Type', 'application/json');
         response.statusCode = value.statusCode;
         response.statusMessage = value.statusMessage;
-        // Example: Return only safe fields
+        // the success answer carries the notified data (entry, asset or content type) and nothing else
         const safeBody = {
           data: value.body?.data || value?.body || null
         };
@@ -265,19 +324,15 @@ const requestHandler = (request, response) => {
     }
     return;
   }).catch((error) => {
-    debug(MESSAGES.ERROR, error);
+    debug(MESSAGES.ERROR, safeText(error));
     
     // Enhanced error response handling
     if (!response.headersSent && !response.destroyed) {
       try {
+        // the client gets the status line only, never a body or an error text
         const safeError = {
           statusCode: error.statusCode || 500,
           statusMessage: error.statusMessage || 'Internal Server Error',
-          body: typeof error.body === 'string' 
-          ? error.body 
-          : (typeof error.body === 'object' && error.body !== null
-              ? JSON.stringify(error.body)
-              : 'An unexpected error occurred.'),    
         };
         
         response.setHeader('Content-Type', 'application/json');
@@ -299,10 +354,19 @@ const requestHandler = (request, response) => {
 };
 
 /**
- * Creates server for webhook listener.
- * @param {Object} config
- * @param {Function} notify
- * @returns {http.Server}
+ * Creates the HTTP server of the webhook listener. It does not call listen.
+ *
+ * The request handler answers: 400 for a non-POST request, a body that is not a JSON object, bad JSON or
+ * missing data; 404 for another URL; 401 for failed basic auth or signature; 413 for a body over the limit;
+ * 415 for a content type that is not JSON; 417 for a custom header mismatch; 403 for an event that is not in
+ * `listener.actions`; 200 when the notification was accepted. A failed notification is answered 200 unless
+ * `listener.respondWithErrorStatus` is true (then 500).
+ *
+ * @param {Object} config listener config (see the README table): `listener.endpoint`, `listener.basic_auth`,
+ *   `listener.headers`, `listener.signature`, `listener.actions`, `listener.respondWithErrorStatus`,
+ *   `listener.notifyWaitMs` and, at the top level, `reqBodyLimit`
+ * @param {Function} notify called with the event data; returns a promise (null means the engine is locked)
+ * @returns {http.Server} the server, not listening yet
  */
 export function createListener(config, notify) {
   if (!config) { throw new Error('Please provide configurations.'); }

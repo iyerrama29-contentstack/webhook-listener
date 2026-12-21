@@ -8,7 +8,7 @@
 
 import { createHash, createHmac, timingSafeEqual } from 'crypto';
 
-const SECRET_KEY = /pass|secret|token|key|auth|credential|signature|url|uri|proxy|dsn|cookie/i;
+const SECRET_KEY = /pass|pwd|secret|token|key|auth|credential|signature|url|uri|proxy|dsn|cookie/i;
 // the text is cut to a fixed length, and uri credentials are found with one linear scan
 const MAX_TEXT = 4000;
 // secret values shorter than this are masked by key only, never by value
@@ -21,6 +21,10 @@ const MARGIN = 1000;
  * Collects every secret value of a config: all values under listener.basic_auth,
  * listener.headers and listener.signature.secret, and any string whose key name
  * looks like a secret. Used to mask the same value wherever it is printed.
+ *
+ * Each secret is also returned in the forms it takes in transit: URL-encoded, escaped for JSON,
+ * and (for basic auth) the base64 text of "user:password" that a Basic header carries.
+ * The list is sorted longest first.
  */
 export function collectSecrets(config: any): string[] {
   const found = new Set<string>();
@@ -30,6 +34,13 @@ export function collectSecrets(config: any): string[] {
     }
     if (typeof v === 'string' && v.length >= min) {
       found.add(v);
+      // derived forms of the same secret
+      const forms = [encodeURIComponent(v), JSON.stringify(v).slice(1, -1)];
+      forms.forEach((f) => {
+        if (f !== v && f.length >= min) {
+          found.add(f);
+        }
+      });
     }
   };
   const walk = (node: any, depth: number) => {
@@ -50,6 +61,11 @@ export function collectSecrets(config: any): string[] {
   if (l.basic_auth) {
     // the user name is not a secret by value
     add(l.basic_auth.pass);
+    // the Basic header carries base64("user:password")
+    if (l.basic_auth.pass !== undefined && l.basic_auth.pass !== null && l.basic_auth.pass !== '') {
+      const pair = String(l.basic_auth.user) + ':' + String(l.basic_auth.pass);
+      add(Buffer.from(pair).toString('base64'));
+    }
   }
   Object.keys(l.headers || {}).forEach((k) => add(l.headers[k]));
   if (l.signature) {
@@ -167,9 +183,46 @@ export function safeEqual(a: any, b: any): boolean {
 }
 
 /**
+ * Reads `toleranceSeconds`. Not set: 300. A number, or a string that holds a number, is used when it is
+ * finite and above 0. A string that is not numeric (for example '30s') is refused (`error: true`): a typo
+ * must not widen the replay window. Other values that are not numeric (null, an object) fall back to 300 and
+ * say so (`fallback: true`). A number that is 0, negative or not finite is refused too, because it would turn
+ * the replay check off.
+ */
+export function resolveTolerance(value: any): { seconds: number, fallback: boolean, error: boolean } {
+  if (value === undefined) {
+    return { seconds: 300, fallback: false, error: false };
+  }
+  let n: number | undefined;
+  if (typeof value === 'number') {
+    n = value;
+  } else if (typeof value === 'string' && value.trim() !== '' && !isNaN(Number(value))) {
+    n = Number(value);
+  }
+  if (n === undefined) {
+    if (typeof value === 'string') {
+      return { seconds: 300, fallback: false, error: true };
+    }
+    return { seconds: 300, fallback: true, error: false };
+  }
+  if (!isFinite(n) || n <= 0) {
+    return { seconds: 300, fallback: false, error: true };
+  }
+  return { seconds: n, fallback: false, error: false };
+}
+
+/**
  * Optional shared secret HMAC check over the raw body. This is a generic
  * scheme, not the Contentstack signature scheme (not verified).
- * Returns an error text when the request must be rejected, else undefined.
+ * "Raw" means the body as body-parser hands it to the verify hook: after a `content-encoding` such as gzip is
+ * undone. The signature must cover the decoded bytes, not the bytes on the wire.
+ * Replay protection exists only when cfg.timestampHeader is set. Then cfg.toleranceSeconds
+ * (default 300) must be a finite positive number, or the request is rejected. A string that is not numeric
+ * is refused (the request gets 401). null or an object is read as 300.
+ * @param cfg listener.signature config: secret, header, algorithm, encoding, timestampHeader, toleranceSeconds
+ * @param headers request headers with lower-case names
+ * @param rawBody the raw request body
+ * @returns an error text when the request must be rejected, else undefined.
  */
 export function checkSignature(cfg: any, headers: any, rawBody: Buffer | undefined): string | undefined {
   if (!cfg.secret) {
@@ -199,7 +252,12 @@ export function checkSignature(cfg: any, headers: any, rawBody: Buffer | undefin
     if (!ts || !isFinite(tsNum)) {
       return 'Missing timestamp header.';
     }
-    const tolerance = typeof cfg.toleranceSeconds === 'number' ? cfg.toleranceSeconds : 300;
+    const resolved = resolveTolerance(cfg.toleranceSeconds);
+    // a window that is not a finite positive number would turn the replay check off
+    if (resolved.error) {
+      return 'Signature toleranceSeconds must be a finite positive number.';
+    }
+    const tolerance = resolved.seconds;
     // accept seconds or milliseconds
     const seconds = tsNum > 1e11 ? tsNum / 1000 : tsNum;
     if (Math.abs(Date.now() / 1000 - seconds) > tolerance) {

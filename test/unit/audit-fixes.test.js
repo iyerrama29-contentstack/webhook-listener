@@ -333,7 +333,9 @@ describe('Round 3: masking limits (N2, N3, N8)', () => {
     expect(secrets).toEqual([]);
     expect(maskText('received at /notify for stack abc', secrets)).toBe('received at /notify for stack abc');
     const cfg2 = { listener: { basic_auth: { user: 'administrator', pass: 'long-pass-1' } } };
-    expect(collectSecrets(cfg2)).toEqual(['long-pass-1']);
+    // the password is there, and so is the base64 form of user:password (see the RW-6 tests)
+    expect(collectSecrets(cfg2)).toContain('long-pass-1');
+    expect(collectSecrets(cfg2)).not.toContain('administrator');
   });
   test('N8: an object or array under a secret key is masked whole', () => {
     const out = mask({ token: ['x'], auth: { bearer: 'y' }, plain: 'ok' }, []);
@@ -342,15 +344,15 @@ describe('Round 3: masking limits (N2, N3, N8)', () => {
   });
 });
 
-describe('Round 3: default answers equal master (N7)', () => {
+describe('Round 3: default answers equal master (N7), except malformed bodies (RW-3)', () => {
   test('GET is 400', async () => {
     expect((await call(clone(defaultConfig), okNotify, { method: 'GET' })).statusCode).toBe(400);
   });
   test('wrong url is 404', async () => {
     expect((await call(clone(defaultConfig), okNotify, { url: '/other' })).statusCode).toBe(404);
   });
-  test('bad JSON is 500', async () => {
-    expect((await call(clone(defaultConfig), okNotify, { rawBody: '{bad' })).statusCode).toBe(500);
+  test('bad JSON is 400 (was 500, see RW-3)', async () => {
+    expect((await call(clone(defaultConfig), okNotify, { rawBody: '{bad' })).statusCode).toBe(400);
   });
   test('unknown action is 403', async () => {
     const body = JSON.stringify({ module: 'entry', event: 'nope', data: { locale: 'en', entry: {}, content_type: { uid: 'c' } } });
@@ -439,7 +441,7 @@ describe('Round 4: the cut (F1), uri forms (F5), numeric secrets (F6), signature
 
   test('F6: a numeric secret of 6 digits or more is masked by value', () => {
     const secrets = collectSecrets({ listener: { headers: { 'x-n': 1234567 }, basic_auth: { user: 'u', pass: 7654321 } } });
-    expect(secrets.sort()).toEqual(['1234567', '7654321']);
+    expect(secrets).toEqual(expect.arrayContaining(['1234567', '7654321']));
     expect(maskText('value 1234567 here', secrets)).not.toContain('1234567');
     expect(collectSecrets({ listener: { headers: { 'x-n': 12345 } } })).toEqual([]);
   });

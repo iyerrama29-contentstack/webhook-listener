@@ -6,6 +6,10 @@
 
 'use strict';
 
+/**
+ * Defaults, merged under the config given to `start`. Authentication is not on by default:
+ * set `listener.basic_auth`, `listener.headers` or `listener.signature`. See the README.
+ */
 export const defaultConfig = {
   listener: {
     port: 5000,
@@ -28,7 +32,8 @@ export const defaultConfig = {
         'delete',
       ],
     },
-    // Enhanced error handling and reconnection settings
+    // Not used by this version (the reconnection code was dead and is removed). Kept so a config that
+    // sets these values stays valid.
     reconnection: {
       enabled: true,
       maxAttempts: 5,
